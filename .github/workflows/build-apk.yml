@@ -14,10 +14,12 @@ jobs:
           ls *.zip || { echo "File .zip tidak ditemukan di root repo"; exit 1; }
           unzip -o *.zip -d build
 
-      - name: Pasang App.jsx dan terapkan perbaikan
+      - name: Pasang App.jsx dan terapkan perbaikan dasar
         run: |
-          [ -f App.jsx ] || { echo "App.jsx tidak ditemukan di root repo"; exit 1; }
-          cp App.jsx build/src/App.jsx
+          F=$(find . -path ./build -prune -o -type f -iname 'app.jsx' -print | head -n 1)
+          echo "File ditemukan: $F"
+          [ -n "$F" ] || { echo "app.jsx tidak ditemukan di repo. Buat file bernama App.jsx di root repo."; ls -la; exit 1; }
+          cp "$F" build/src/App.jsx
           python3 - <<'PY'
           import re
           p = 'build/src/App.jsx'
@@ -41,7 +43,132 @@ jobs:
               r'const blob = new Blob\(\[JSON\.stringify\(payload\)\].*?URL\.revokeObjectURL\(url\);',
               lambda _: "await saveFile(`paketku-backup-${toDateInputValue(new Date())}.json`, JSON.stringify(payload), 'application/json');",
               s, count=1, flags=re.S)
-          print('OK: patch CSV =', n1, ', patch Backup =', n2)
+          print('patch CSV =', n1, ', patch Backup =', n2, '(harus 1 dan 1)')
+          open(p, 'w', encoding='utf-8').write(s)
+          PY
+
+      - name: Perbaikan alamat OCR dan kompres foto
+        run: |
+          python3 - <<'PY'
+          p = 'build/src/App.jsx'
+          s = open(p, encoding='utf-8').read()
+
+          HELPER = r'''const isNoiseLine = (l) => {
+            const t = (l || "").trim();
+            if (!t) return true;
+            if (/\|/.test(t)) return true;
+            if (/\b\d+[.,]\d+\s*(KG|GR|GRAM)\b/i.test(t)) return true;
+            if (/\b\d{1,2}[-:./]\d{1,2}[-:./]\d{2,4}\b/.test(t)) return true;
+            const alnum = (t.match(/[A-Za-z0-9]/g) || []).length;
+            if (t.length >= 4 && alnum / t.length < 0.55) return true;
+            return false;
+          };
+          const cleanAddress = (addr) => {
+            let t = (addr || "").replace(/\s+/g, " ");
+            const cut = t.search(/\s*(\||\b\d+[.,]\d+\s*(KG|GR|GRAM)\b|\b\d{1,2}[-:./]\d{1,2}[-:./]\d{2,4}\b)/i);
+            if (cut > 0) t = t.slice(0, cut);
+            return t.replace(/[|#]/g, " ").replace(/\s+/g, " ").replace(/[\s,;:.\-]+$/, "").trim();
+          };
+          '''
+
+          def rep(old, new, label):
+              global s
+              n = s.count(old)
+              if n:
+                  s = s.replace(old, new)
+              print(label, '=', n)
+
+          if 'isNoiseLine' not in s:
+              rep('function parseIndonesianShippingLabel(rawText, barcodeValue = null) {',
+                  HELPER + 'function parseIndonesianShippingLabel(rawText, barcodeValue = null) {',
+                  'helper alamat (harus 1)')
+              rep('collected.push(lines[j]);',
+                  'if (isNoiseLine(lines[j])) break;\n        collected.push(lines[j]);',
+                  'stop baris sampah (harus 2)')
+              rep('recipient_address: recipientAddress,',
+                  'recipient_address: cleanAddress(recipientAddress),',
+                  'bersihkan alamat (harus 1)')
+
+          rep('const compressed = await compressImageToDataUrl(source, 1280, 0.84);',
+              'const ocrSource = await compressImageToDataUrl(source, 1280, 0.84);\n      const compressed = await compressImageToDataUrl(ocrSource, 900, 0.62);',
+              'kompres resi (harus 1)')
+          rep('const ocrResult = await runRealOCR(compressed, (prog) => {',
+              'const ocrResult = await runRealOCR(ocrSource, (prog) => {',
+              'OCR pakai versi tajam (harus 1)')
+          rep('compressImageToDataUrl(file, 1080, 0.78)',
+              'compressImageToDataUrl(file, 800, 0.6)', 'kompres foto paket (harus 1)')
+          rep('compressImageToDataUrl(file, 1080, 0.8)',
+              'compressImageToDataUrl(file, 800, 0.6)', 'kompres foto detail (harus 1)')
+
+          open(p, 'w', encoding='utf-8').write(s)
+          PY
+
+      - name: Perbaikan deteksi ekspedisi
+        run: |
+          python3 - <<'PY'
+          import re
+          p = 'build/src/App.jsx'
+          s = open(p, encoding='utf-8').read()
+
+          HELPER = r'''const detectCourierFromText = (upper) => {
+            if (/J\s?&\s?T\s*CARGO/.test(upper)) return 'J&T Cargo';
+            if (/J\s?&\s?T|J&AMP;T|\bJNT\b|J\s+AND\s+T/.test(upper)) return 'J&T Express';
+            if (/SPX\s*EXPRESS|SPXID|SHOPEE\s*EXPRESS|\bSPX\b/.test(upper)) return 'SPX Express';
+            if (/SICEPAT|SI\s*CEPAT/.test(upper)) return 'SiCepat';
+            if (/ANTERAJA|ANTER\s*AJA/.test(upper)) return 'AnterAja';
+            if (/NINJA\s*XPRESS|NINJAVAN|NJV/.test(upper)) return 'Ninja Xpress';
+            if (/ID\s*EXPRESS|IDX/.test(upper)) return 'ID Express';
+            if (/LION\s*PARCEL/.test(upper)) return 'Lion Parcel';
+            if (/POS\s*INDONESIA|POS\s*AJA/.test(upper)) return 'Pos Indonesia';
+            if (/\bJNE\b|TLJR/.test(upper)) return 'JNE';
+            return '';
+          };
+          const detectCourierFromResi = (t) => {
+            const r = (t || '').trim().toUpperCase();
+            if (/^SPXID/.test(r)) return 'SPX Express';
+            if (/^J[A-Z]\d{8,}$/.test(r)) return 'J&T Express';
+            if (/^(TLJR|CM\d)/.test(r)) return 'JNE';
+            if (/^NJV/.test(r)) return 'Ninja Xpress';
+            if (/^00\d{10,}/.test(r)) return 'SiCepat';
+            if (/^1000\d/.test(r)) return 'AnterAja';
+            return '';
+          };
+          '''
+
+          def sub(pattern, repl, label):
+              global s
+              s, n = re.subn(pattern, lambda _: repl, s, count=1, flags=re.S)
+              print(label, '=', n, '(harus 1)')
+
+          if 'detectCourierFromText' not in s:
+              s = s.replace('function parseIndonesianShippingLabel(rawText, barcodeValue = null) {',
+                            HELPER + 'function parseIndonesianShippingLabel(rawText, barcodeValue = null) {', 1)
+              sub(r"let courier = '';.*?(?=// 3\. Ekstrak Nomor Resi)",
+                  "let courier = detectCourierFromText(upper);\n\n  ", 'deteksi dari teks')
+              sub(r"// Perbaiki ekspedisi berdasarkan prefix.*?(?=// 4\. Ekstrak Nomor Telepon)",
+                  "// Awalan nomor resi lebih akurat dari teks OCR\n  if (trackingNumber) {\n    const byResi = detectCourierFromResi(trackingNumber);\n    if (byResi) courier = byResi;\n  }\n\n  ",
+                  'prioritas awalan resi')
+              sub(r"/\\b\(JX\[0-9\]\{8,14\}\)\\b/i,",
+                  "/\\b(J[A-Z][0-9]{9,13})\\b/i,\n      /\\b(JX[0-9]{8,14})\\b/i,", 'pola resi J&T')
+
+          for old, new, label in [
+              ("courier: courier || 'SPX Express',", "courier: courier || '',", 'hapus default parser'),
+              ("courier: ocrResult.courier || 'SPX Express',", "courier: ocrResult.courier || '',", 'hapus default form'),
+          ]:
+              n = s.count(old)
+              s = s.replace(old, new)
+              print(label, '=', n, '(harus 1)')
+
+          s, n = re.subn(r"(value=\{form\.courier\}.*?>\s*)(\{COURIERS\.map)",
+                         lambda m: m.group(1) + '<option value="">Pilih ekspedisi...</option>\n                    ' + m.group(2),
+                         s, count=1, flags=re.S)
+          print('opsi kosong =', n, '(harus 1)')
+
+          s, n = re.subn(r"(const cleanedResi = form\.tracking_number\.trim\(\)\.toUpperCase\(\);)",
+                         lambda m: m.group(1) + "\n    if (!form.courier) {\n      showToast('Pilih ekspedisi terlebih dahulu.', 'error');\n      return;\n    }",
+                         s, count=1)
+          print('validasi ekspedisi =', n, '(harus 1)')
+
           open(p, 'w', encoding='utf-8').write(s)
           PY
 
